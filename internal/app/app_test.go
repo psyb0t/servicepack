@@ -45,6 +45,21 @@ func waitForRunningServices(
 		"not all services reported running")
 }
 
+// waitForAppRunning blocks until Run has stored its cancel function, which is
+// the point from which Stop and a cancelled context end the app the normal
+// way. It replaces fixed sleeps that stood in for the same condition.
+func waitForAppRunning(t *testing.T, a *App) {
+	t.Helper()
+
+	require.Eventually(t, func() bool {
+		a.cancelMu.Lock()
+		defer a.cancelMu.Unlock()
+
+		return a.cancel != nil
+	}, servicesRunningTimeout, servicesRunningPoll,
+		"app never reached the running state")
+}
+
 // createTestApp creates an app with mock services instead of real ones.
 func createTestApp() *App {
 	// Reset and clear the service manager to avoid loading real services
@@ -106,8 +121,7 @@ func TestApp_Run(t *testing.T) {
 					done <- app.Run(ctx)
 				}()
 
-				// Give app time to start
-				time.Sleep(10 * time.Millisecond)
+				waitForAppRunning(t, app)
 
 				// Stop the app
 				err := app.Stop(ctx)
@@ -197,6 +211,35 @@ func TestApp_Stop(t *testing.T) {
 	})
 }
 
+// TestApp_StopBeforeRunPreventsRun covers a Stop that lands before Run has
+// stored its cancel function, as a signal in the first moments of startup
+// does. The request must not be lost: Run returns without starting services.
+func TestApp_StopBeforeRunPreventsRun(t *testing.T) {
+	servicemanager.ResetInstance()
+	servicemanager.GetInstance().ClearServices()
+
+	svc := servicemanager.NewMockService("late")
+	app := &App{serviceManager: servicemanager.GetInstance()}
+	app.serviceManager.Add(svc)
+
+	require.NoError(t, app.Stop(context.Background()))
+
+	ctx := t.Context()
+
+	done := make(chan error, 1)
+
+	go func() { done <- app.Run(ctx) }()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run kept running after a Stop that came before it")
+	}
+
+	assert.False(t, svc.WasRunCalled(), "no service may start after Stop")
+}
+
 func TestApp_GetInstance(t *testing.T) {
 	// Reset singleton before test
 	resetInstance()
@@ -235,8 +278,7 @@ func TestApp_RunAndStop_Integration(t *testing.T) {
 			runDone <- app.Run(ctx)
 		}()
 
-		// Let app start
-		time.Sleep(50 * time.Millisecond)
+		waitForAppRunning(t, app)
 
 		// Stop app
 		stopErr := app.Stop(ctx)
@@ -467,7 +509,7 @@ func runAppBriefly(t *testing.T, a *App) {
 
 	go func() { done <- a.Run(ctx) }()
 
-	time.Sleep(20 * time.Millisecond)
+	waitForAppRunning(t, a)
 	cancel()
 
 	select {

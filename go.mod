@@ -1,6 +1,6 @@
 module github.com/psyb0t/servicepack
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/psyb0t/ctxerrors v0.9.0

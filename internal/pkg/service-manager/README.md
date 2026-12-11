@@ -31,7 +31,7 @@ closed. A clean return is logged as a clean service exit; a non-nil error goes
 through retry/failure handling. A panic is recovered and represented as
 `ErrServicePanic` so it cannot tear down the process without context.
 
-`Stop` is called after the manager cancels its run context. It should close
+`Stop` is called after the manager cancels that service's start group's run context. It should close
 resources, not start unbounded work. Its context is never already cancelled:
 when `Run` stops the services itself, after a service failure or a cancelled
 parent context, it passes a copy of its context without the cancellation, and
@@ -47,8 +47,11 @@ the service named by the invoked command. That is why constructors should own
 configuration parsing and client setup, while package initialization should
 remain side-effect free.
 
+`RegisterWithoutCommands(name, factory)` is `Register` for a service that does
+not implement `Commander`; its root command is hidden from `--help`.
+
 Generated `internal/pkg/services/services.gen.go` calls `Register` for each
-discovered service. It is generation output, not a hand-maintained registry.
+discovered `Commander` and `RegisterWithoutCommands` for the others. It is generation output, not a hand-maintained registry.
 Use `make service-registration` after modifying services.
 
 ## Startup graph
@@ -120,9 +123,14 @@ therefore a bug in the caller, not a supported way to run two instances.
 
 ## Stop behavior
 
-`Stop` cancels the run context once, then walks the resolved start groups in
-reverse order. It stops each group concurrently and waits for that group before
-moving to the preceding one. The local per-service timeout is 30 seconds.
+A `Stop` that arrives before `Run` has stored its cancel function, for example
+while the factories are still running, is remembered. `Run` then returns
+without starting any group. A manager that has been stopped does not run again.
+
+A run context cancelled while a group waits for readiness also ends startup:
+the groups after it are not launched.
+
+Each start group runs under its own context, which does not follow the manager's run context. `Stop` ends the manager's run context, which ends startup, then walks the start groups in reverse order. For each group it cancels the group's context, calls every service's `Stop` concurrently, and waits for the group's `Run` calls to return before it moves to the preceding group. A dependency's `Run` therefore keeps running until every service that depends on it has finished. The local per-service timeout is 30 seconds, for each `Stop` and for each group's `Run` calls.
 
 In the normal application path, the runner supplies a shorter whole-process
 deadline (10 seconds by default), so services must respect the passed context

@@ -84,11 +84,18 @@ const (
 )
 
 type ServiceManager struct {
-	factories     map[string]ServiceFactory
-	factoriesMu   sync.RWMutex
+	factories   map[string]ServiceFactory
+	factoriesMu sync.RWMutex
+	noCommands  map[string]bool
+	// stopRequested records a Stop that ran before Run stored its cancel
+	// function. Guarded by cancelMu.
+	stopRequested bool
 	services      map[string]Service
 	servicesMutex sync.RWMutex
 	startGroups   []serviceGroup
+	// groupRuns holds, for each entry of startGroups, what Stop needs to
+	// end that group's Run calls before it moves to an earlier group.
+	groupRuns     []groupRun
 	startGroupsMu sync.RWMutex
 	wg            sync.WaitGroup
 	cancel        context.CancelFunc
@@ -97,10 +104,18 @@ type ServiceManager struct {
 	stopTimeout   time.Duration
 }
 
+// groupRun is one started group's Run context and the channels that close
+// when each of its services' Run has returned for good.
+type groupRun struct {
+	cancel context.CancelFunc
+	exited []chan struct{}
+}
+
 func GetInstance() *ServiceManager {
 	serviceManagerOnce.Do(func() {
 		serviceManagerInstance = &ServiceManager{
 			factories:   make(map[string]ServiceFactory),
+			noCommands:  make(map[string]bool),
 			services:    make(map[string]Service),
 			stopTimeout: defaultStopTimeout,
 		}
@@ -130,6 +145,23 @@ func (s *ServiceManager) Register(
 	)
 
 	s.factories[name] = factory
+	// A later plain Register replaces the factory, so it also clears the flag.
+	delete(s.noCommands, name)
+}
+
+// RegisterWithoutCommands is Register for a service that does not implement
+// Commander. The service behaves the same, but its root command is hidden
+// from help, because it could only fail with ErrNoCommands.
+func (s *ServiceManager) RegisterWithoutCommands(
+	name string,
+	factory ServiceFactory,
+) {
+	s.Register(name, factory)
+
+	s.factoriesMu.Lock()
+	defer s.factoriesMu.Unlock()
+
+	s.noCommands[name] = true
 }
 
 // RegisteredNames returns the names of all registered
@@ -250,7 +282,10 @@ func (s *ServiceManager) Commands() []*cobra.Command {
 	cmds := make([]*cobra.Command, 0, len(s.factories))
 
 	for name := range s.factories {
-		cmds = append(cmds, s.buildServiceCommand(name))
+		cmd := s.buildServiceCommand(name)
+		cmd.Hidden = s.noCommands[name]
+
+		cmds = append(cmds, cmd)
 	}
 
 	return cmds
@@ -347,6 +382,13 @@ func (s *ServiceManager) Run(ctx context.Context) error {
 
 	s.cancelMu.Lock()
 	s.cancel = cancel
+
+	// A Stop that ran before this point found no cancel function to call. End
+	// the context now, so no group starts and Run returns.
+	if s.stopRequested {
+		cancel()
+	}
+
 	s.cancelMu.Unlock()
 
 	s.servicesMutex.RLock()
@@ -356,6 +398,11 @@ func (s *ServiceManager) Run(ctx context.Context) error {
 	defer close(errCh)
 
 	defer s.wg.Wait()
+
+	// A Stop that ran before any group started stopped nothing, and the later
+	// Stop below is then a no-op. Every group's context ends here anyway, so
+	// the wait above always returns.
+	defer s.cancelGroups()
 
 	// Stop cancels ctx before it stops the services, so handing it ctx itself
 	// gave every service's Stop an already-cancelled context whenever shutdown
@@ -430,6 +477,17 @@ func (s *ServiceManager) runServiceGroups(
 	defer s.startGroupsMu.Unlock()
 
 	for i, group := range groups {
+		// A shutdown requested while an earlier group was starting must not
+		// launch the groups that depend on it.
+		if ctx.Err() != nil {
+			ctxscope.GetLogger(ctx).Debug(
+				"run context done during startup, not starting later groups",
+				"group", i,
+			)
+
+			return
+		}
+
 		if failure.failed() {
 			ctxscope.GetLogger(ctx).Debug(
 				"service failed during startup, not starting later groups",
@@ -449,34 +507,56 @@ func (s *ServiceManager) runServiceGroups(
 			"services", names,
 		)
 
-		launchedCh := make(chan struct{}, len(group))
-		exitedChs := make([]chan struct{}, len(group))
+		run := s.launchGroup(ctx, group, errCh, failure)
 
-		for idx, service := range group {
-			s.wg.Add(1)
-
-			exitedCh := make(chan struct{})
-			exitedChs[idx] = exitedCh
-
-			go func(svc Service) {
-				defer s.wg.Done()
-				defer close(exitedCh)
-
-				launchedCh <- struct{}{}
-
-				serviceCtx := withServiceScope(ctx, svc.Name())
-
-				s.runService(serviceCtx, svc, errCh, failure)
-			}(service)
-		}
-
-		for range len(group) {
-			<-launchedCh
-		}
-
-		s.waitGroupReady(ctx, group, exitedChs, failure)
+		// The group is recorded before the ready wait, so Stop also ends a
+		// group whose startup was cut short.
 		s.startGroups = append(s.startGroups, group)
+		s.groupRuns = append(s.groupRuns, run)
+
+		s.waitGroupReady(ctx, group, run.exited, failure)
 	}
+}
+
+// launchGroup starts every service of one group and returns once each Run
+// goroutine is running. The group's services run under their own context,
+// which Stop ends group by group in reverse start order. It does not follow
+// ctx's cancellation, so a dependency keeps running while the services that
+// use it wind down.
+func (s *ServiceManager) launchGroup(
+	ctx context.Context,
+	group serviceGroup,
+	errCh chan<- error,
+	failure *failureSignal,
+) groupRun {
+	launchedCh := make(chan struct{}, len(group))
+	exitedChs := make([]chan struct{}, len(group))
+
+	groupCtx, groupCancel := context.WithCancel(context.WithoutCancel(ctx))
+
+	for idx, service := range group {
+		s.wg.Add(1)
+
+		exitedCh := make(chan struct{})
+		exitedChs[idx] = exitedCh
+
+		go func(svc Service) {
+			defer s.wg.Done()
+			defer close(exitedCh)
+
+			launchedCh <- struct{}{}
+
+			serviceCtx := withServiceScope(groupCtx, svc.Name())
+
+			s.runService(serviceCtx, svc, errCh, failure)
+		}(service)
+	}
+
+	for range len(group) {
+		<-launchedCh
+	}
+
+	return groupRun{cancel: groupCancel, exited: exitedChs}
 }
 
 // waitGroupReady waits for every ReadyNotifier in the group to signal ready.
@@ -689,6 +769,8 @@ func (s *ServiceManager) safeRun(
 func (s *ServiceManager) Stop(ctx context.Context) {
 	s.cancelMu.Lock()
 
+	s.stopRequested = true
+
 	if s.cancel != nil {
 		s.cancel()
 	}
@@ -703,12 +785,56 @@ func (s *ServiceManager) Stop(ctx context.Context) {
 		defer s.startGroupsMu.RUnlock()
 
 		for i := len(s.startGroups) - 1; i >= 0; i-- {
-			s.stopGroup(ctx, s.startGroups[i])
+			s.stopGroup(ctx, s.startGroups[i], s.groupRuns[i])
 		}
 	})
 }
 
+// cancelGroups ends every started group's Run context. Cancelling one twice
+// is harmless.
+func (s *ServiceManager) cancelGroups() {
+	s.startGroupsMu.RLock()
+	defer s.startGroupsMu.RUnlock()
+
+	for _, run := range s.groupRuns {
+		run.cancel()
+	}
+}
+
+// stopGroup ends one group: it cancels the group's Run context, calls Stop
+// on each service, and waits for their Run calls to return, each bounded by
+// stopTimeout, so the earlier groups they depend on are still running until
+// then.
 func (s *ServiceManager) stopGroup(
+	ctx context.Context,
+	group serviceGroup,
+	run groupRun,
+) {
+	run.cancel()
+
+	s.stopGroupServices(ctx, group)
+	s.waitGroupExited(ctx, run)
+}
+
+func (s *ServiceManager) waitGroupExited(ctx context.Context, run groupRun) {
+	timer := time.NewTimer(s.stopTimeout)
+	defer timer.Stop()
+
+	for _, exited := range run.exited {
+		select {
+		case <-exited:
+		case <-timer.C:
+			ctxscope.GetLogger(ctx).Error(
+				"service run did not return after stop",
+				"timeout", s.stopTimeout,
+			)
+
+			return
+		}
+	}
+}
+
+func (s *ServiceManager) stopGroupServices(
 	ctx context.Context,
 	group serviceGroup,
 ) {

@@ -34,13 +34,15 @@ the runner should hang forever.
 ## Deadline semantics
 
 `RUNNER_SHUTDOWNTIMEOUT` is parsed through `gonfiguration` and defaults to
-`10s`. Once shutdown begins, the runner calls `Stop` with a fresh timeout
-context based on `context.WithoutCancel(applicationContext)`. That lets cleanup
-run even though the application context was cancelled to tell `Run` methods to
-exit.
+`10s`. It must be positive: `0s` or a negative value is refused with
+`ErrInvalidShutdownTimeout` before the application starts. Once shutdown begins,
+the runner first cancels the application context to tell `Run` to exit, then
+calls `Stop` with a fresh timeout context based on
+`context.WithoutCancel(applicationContext)`. That lets cleanup run even though
+the application context was cancelled.
 
-If `Stop` does not complete before the deadline, `RunContext` returns
-`ErrShutdownTimeout`. The caller can treat that as an unhealthy shutdown and
+If `Stop` or `Run` does not complete before the deadline, `RunContext` returns
+`ErrShutdownTimeout`, joined with any error that started the shutdown. The caller can treat that as an unhealthy shutdown and
 the process is free to exit rather than wait indefinitely.
 
 The app's service manager has its own per-service stopping mechanics, but the
@@ -67,4 +69,4 @@ which uses the Docker development environment and the race detector.
 
 For the surrounding application/service orchestration, see the
 [service manager README](../../internal/pkg/service-manager/README.md) and
-[lifecycle overview](../../docs/services-and-lifecycle.md).
+[lifecycle overview](https://psyb0t.github.io/servicepack/services-and-lifecycle/).

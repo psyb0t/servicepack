@@ -34,7 +34,7 @@ name. `Run` must return when its context is cancelled. `Stop` is where
 you close listeners, drain work, flush a client, or do other bounded cleanup.
 
 Do not use `Stop` as the first mechanism that tells a service to stop. The
-manager cancels its run context before calling `Stop`; `Run` should be written
+manager cancels the service's `Run` context before calling `Stop`; `Run` should be written
 to observe that cancellation on its own.
 
 Use `ctxscope` at service boundaries so all logs include the service name:
@@ -135,9 +135,12 @@ that local run. If filtering yields no services, startup returns an error.
 
 `Commander` is for commands owned by one service. It lets an operator invoke,
 for example, `my-service database migrate` without building the rest of the
-application's service graph. Every registered service appears as a command in
-`--help`; running one that does not implement `Commander` fails with
-`service has no commands`.
+application's service graph. Every registered service has a root command, but
+the generated registration uses `RegisterWithoutCommands` for a service that
+does not implement `Commander`, which hides its command from `--help`. Running
+it anyway fails with `service has no commands`. Run `make service-registration`
+after an update to pick this up; a registration written by hand with
+`Register` keeps its command listed.
 
 `cmd/commands.go` is for app-level Cobra commands that do not belong to a
 specific service. `cmd/init.go` is the extension point for application hooks:
@@ -163,8 +166,7 @@ goroutine they start respect the supplied context.
 context and application errors. It then creates a shutdown context bounded by
 `RUNNER_SHUTDOWNTIMEOUT` (default `10s`) and calls application stop.
 
-The service manager cancels every running service, then stops dependency groups
-in reverse order; services within each group stop concurrently. Each `Stop`
+The service manager stops dependency groups in reverse start order. For each group it cancels the group's `Run` context, stops the group's services concurrently, and waits for their `Run` calls to return before it moves to the services they depend on, so a dependency keeps running until its dependents are done. Each `Stop`
 gets a context that is not cancelled, limited to the manager's 30 seconds per
 service, so a drain such as `http.Server.Shutdown(ctx)` has time to finish.
 

@@ -23,6 +23,7 @@ type App struct {
 	wg             sync.WaitGroup
 	cancel         context.CancelFunc
 	cancelMu       sync.Mutex
+	stopRequested  bool // a Stop ran; guarded by cancelMu
 	stopOnce       sync.Once
 	serviceManager *servicemanager.ServiceManager
 	preRunHooks    []HookFunc
@@ -73,7 +74,16 @@ func (a *App) Run(ctx context.Context) error {
 
 	a.cancelMu.Lock()
 	a.cancel = cancel
+	stopped := a.stopRequested
 	a.cancelMu.Unlock()
+
+	// A Stop that ran before this point found no cancel function to call and
+	// spent its stopOnce, which also ran the post-stop hooks. Start nothing.
+	if stopped {
+		ctxscope.GetLogger(ctx).Info("app stopped before run, not starting")
+
+		return nil
+	}
 
 	// Defers run LIFO, so these three are registered in the REVERSE of the
 	// order they must run in: Stop first (it cancels the context, which is
@@ -124,6 +134,8 @@ func (a *App) Run(ctx context.Context) error {
 
 func (a *App) Stop(ctx context.Context) error {
 	a.cancelMu.Lock()
+
+	a.stopRequested = true
 
 	if a.cancel != nil {
 		a.cancel()

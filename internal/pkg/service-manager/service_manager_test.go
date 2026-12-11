@@ -1232,6 +1232,269 @@ func TestServiceManager_ReverseOrderShutdown(
 		"db should stop after api")
 }
 
+// drainingService records when its Run context ends and, after drainFor,
+// when its Run returns.
+type drainingService struct {
+	name     string
+	deps     []string
+	drainFor time.Duration
+	record   func(event string)
+}
+
+func (s *drainingService) Name() string { return s.name }
+
+func (s *drainingService) Dependencies() []string { return s.deps }
+
+func (s *drainingService) Run(ctx context.Context) error {
+	<-ctx.Done()
+	s.record(s.name + " context ended")
+
+	time.Sleep(s.drainFor)
+	s.record(s.name + " run returned")
+
+	return nil
+}
+
+func (s *drainingService) Stop(context.Context) error { return nil }
+
+// teardownDrain is how long the dependent service keeps draining after its
+// Run context ends.
+const teardownDrain = 100 * time.Millisecond
+
+func TestServiceManager_TeardownFollowsDependencyOrder(t *testing.T) {
+	testCases := []struct {
+		name string
+		stop func(cancel context.CancelFunc, sm *ServiceManager)
+	}{
+		{
+			name: "parent context ends",
+			stop: func(cancel context.CancelFunc, _ *ServiceManager) {
+				cancel()
+			},
+		},
+		{
+			name: "Stop is called",
+			stop: func(_ context.CancelFunc, sm *ServiceManager) {
+				sm.Stop(context.Background())
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ResetInstance()
+
+			sm := GetInstance()
+
+			var (
+				events []string
+				mu     sync.Mutex
+			)
+
+			record := func(event string) {
+				mu.Lock()
+				defer mu.Unlock()
+
+				events = append(events, event)
+			}
+
+			db := &drainingService{name: "db", record: record}
+			api := &drainingService{
+				name: "api", deps: []string{"db"},
+				drainFor: teardownDrain, record: record,
+			}
+
+			sm.Add(db, api)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			done := make(chan error, 1)
+
+			go func() { done <- sm.Run(ctx) }()
+
+			require.Eventually(t, func() bool {
+				sm.startGroupsMu.RLock()
+				defer sm.startGroupsMu.RUnlock()
+
+				return len(sm.startGroups) == 2
+			}, runReturnTimeout, time.Millisecond)
+
+			tc.stop(cancel, sm)
+
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(runReturnTimeout):
+				t.Fatal("Run never returned")
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+
+			// The dependency's Run must still be running while the service
+			// that uses it drains.
+			assert.Equal(t, []string{
+				"api context ended",
+				"api run returned",
+				"db context ended",
+				"db run returned",
+			}, events)
+		})
+	}
+}
+
+// TestServiceManager_StopBeforeRunStillEnds covers a Stop that runs before
+// Run starts any group, as App.Run does when its context is already
+// cancelled. Run must still end the services it starts afterwards.
+func TestServiceManager_StopBeforeRunStillEnds(t *testing.T) {
+	ResetInstance()
+
+	sm := GetInstance()
+	sm.Add(NewTestService("late"))
+	sm.Stop(context.Background())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	done := make(chan error, 1)
+
+	go func() { done <- sm.Run(ctx) }()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(runReturnTimeout):
+		t.Fatal("Run never returned after an early Stop")
+	}
+}
+
+// TestServiceManager_StopBeforeRunPreventsRun covers a Stop that lands before
+// Run has stored its cancel function, as a signal in the first moments of
+// startup does. The request must not be lost: Run returns without starting
+// anything, even though its own context is still live.
+func TestServiceManager_StopBeforeRunPreventsRun(t *testing.T) {
+	ResetInstance()
+
+	sm := GetInstance()
+	svc := NewMockService("late")
+	sm.Add(svc)
+	sm.Stop(context.Background())
+
+	ctx := t.Context()
+
+	done := make(chan error, 1)
+
+	go func() { done <- sm.Run(ctx) }()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(runReturnTimeout):
+		t.Fatal("Run kept running after a Stop that came before it")
+	}
+
+	assert.False(t, svc.WasRunCalled(), "no service may start after Stop")
+}
+
+// TestServiceManager_StopDuringInstantiationIsNotLost covers a Stop that
+// arrives while Run is still calling factories, before it has stored its
+// cancel function.
+func TestServiceManager_StopDuringInstantiationIsNotLost(t *testing.T) {
+	ResetInstance()
+
+	sm := GetInstance()
+	svc := NewMockService("slow-factory")
+	entered := make(chan struct{})
+	release := make(chan struct{})
+
+	sm.Register("slow-factory", func() (Service, error) {
+		close(entered)
+		<-release
+
+		return svc, nil
+	})
+
+	ctx := t.Context()
+
+	done := make(chan error, 1)
+
+	go func() { done <- sm.Run(ctx) }()
+
+	<-entered
+	sm.Stop(context.Background())
+	close(release)
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(runReturnTimeout):
+		t.Fatal("Run kept running after Stop arrived during instantiation")
+	}
+
+	assert.False(t, svc.WasRunCalled(), "no service may start after Stop")
+}
+
+// TestServiceManager_CancelDuringStartupSkipsLaterGroups proves that a run
+// context cancelled while a group waits for readiness does not launch the
+// groups after it.
+func TestServiceManager_CancelDuringStartupSkipsLaterGroups(t *testing.T) {
+	ResetInstance()
+
+	sm := GetInstance()
+	db := NewReadyMockService("db")
+	api := NewReadyMockService("api", "db")
+	sm.Add(db, api)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+
+	go func() { done <- sm.Run(ctx) }()
+
+	waitForRunCalled(t, []Service{db})
+	cancel()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(runReturnTimeout):
+		t.Fatal("Run did not return after its context was cancelled")
+	}
+
+	assert.False(t, api.WasRunCalled(),
+		"a group must not start once the run context is cancelled")
+}
+
+// TestServiceManager_RegisterWithoutCommands proves a service registered as
+// having no subcommands gets a hidden root command, so help does not list a
+// command that can only fail, while the other services stay listed.
+func TestServiceManager_RegisterWithoutCommands(t *testing.T) {
+	ResetInstance()
+
+	sm := GetInstance()
+	sm.Register("cmd", func() (Service, error) {
+		return &commanderService{MockService: NewMockService("cmd")}, nil
+	})
+	sm.RegisterWithoutCommands("plain", func() (Service, error) {
+		return NewTestService("plain"), nil
+	})
+
+	hidden := map[string]bool{}
+	for _, cmd := range sm.Commands() {
+		hidden[cmd.Use] = cmd.Hidden
+	}
+
+	assert.Equal(t, map[string]bool{"cmd": false, "plain": true}, hidden)
+
+	// The service is still registered and runnable.
+	assert.ElementsMatch(t, []string{"cmd", "plain"}, sm.RegisteredNames())
+
+	_, err := sm.Instantiate("plain")
+	require.NoError(t, err)
+}
+
 func TestServiceManager_ReadyNotifier(t *testing.T) {
 	ResetInstance()
 

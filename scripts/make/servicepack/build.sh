@@ -16,7 +16,7 @@ readonly BUILD_VERSION
 # Pinned by digest, not by tag. This is the image `make build` actually uses --
 # the Dockerfiles are a separate path (`make docker-build`), so pinning them
 # alone leaves the default build consuming a mutable tag. Bump deliberately.
-readonly GO_BUILD_IMAGE="golang:1.26.11-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab"
+readonly GO_BUILD_IMAGE="golang:1.26.12-alpine@sha256:d8fb4fff81351d1107e8cf6e1e542e556dcb78bb55e70631c65813e4a4e685dd"
 
 section "Building Application"
 info "Building $APP_NAME binary using Docker..."

@@ -4,6 +4,23 @@ All notable changes per release. Versions follow [semver](https://semver.org)
 pre-1.0 conventions: minor bumps may include breaking REST changes (called
 out explicitly), patch bumps are docs / build / fixes only.
 
+## v1.12.0 (2026-12-11)
+
+Shutdown now tears services down in dependency order and reports every error it sees, a stop signal in the first moments of startup is no longer lost, `--help` stops listing service commands that can only fail, and the images build with Go 1.26.12. After the update, run `make service-registration` to hide those commands; nothing else is needed.
+
+- Updated the images, `make build` and `go.mod` to Go 1.26.12, which fixes the reachable standard library vulnerabilities GO-2026-7037, GO-2026-7039, GO-2026-7049, GO-2026-7051 and GO-2026-7052 in `net/http` and `mime/multipart`.
+- Added `RegisterWithoutCommands(name, factory)` to the service manager. It is `Register` for a service that does not implement `Commander`, and its root command is hidden from `--help`. `make service-registration` now writes it for every service that is not a `Commander`; it is a new method, so a registration file written by hand with `Register` keeps working and keeps its command listed.
+- Fixed shutdown ending every service's `Run` context at the same moment. A dependency could close its resources while a service that uses it was still draining. Each start group now has its own context, and shutdown ends the groups in reverse start order, waiting for a group's `Run` calls to return, up to the stop timeout, before it moves to the groups they depend on.
+- Fixed a `Run` error that came after shutdown began being dropped, so the process exited with status 0. The runner now reports it.
+- Fixed a `Stop` error being reported as a clean shutdown when `Run` had already returned. The runner now waits for both calls and reports every error.
+- Fixed a shutdown timeout dropping the error that started the shutdown. `ErrShutdownTimeout` is now joined with it.
+- Fixed a `Stop` that arrived before `Run` stored its cancel function being lost, in both the app and the service manager. The process then waited out the runner's shutdown timeout and exited with status 1. `Run` now returns without starting services when a stop was already requested.
+- Fixed the runner not cancelling the application context before it waited for `Run`, so a `Run` that returns only when its context ends hung after a signal until the shutdown timeout. The runner now cancels it first, as its README says.
+- Fixed the service manager launching the later start groups after the run context was cancelled while an earlier group waited for readiness.
+- Fixed a zero or negative `RUNNER_SHUTDOWNTIMEOUT` being accepted, which made every shutdown end in `ErrShutdownTimeout`. It is now refused at start with the new `ErrInvalidShutdownTimeout`. Set it to a positive duration.
+- Fixed the runner README linking the lifecycle page by a relative path that does not exist in a project that replaces `docs/`.
+- Removed the runner's unreachable `handleShutdownTimeout` branches, and added tests for signals, a failing or slow `Stop`, and a `Run` that fails during shutdown. The app tests wait for the app to be running instead of sleeping.
+
 ## v1.11.1 (2026-11-27)
 
 The agent skill now describes what `make own` and the Docker-backed targets do, and tells agents to ask before running them.

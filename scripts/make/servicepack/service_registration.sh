@@ -23,6 +23,12 @@ SERVICES_JSON=$(LOG_LEVEL=error go tool gofindimpl \
 	-interface ${SERVICE_IF_FILE}:${SERVICE_IF_NAME} \
 	-dir ${SERVICES_DIR})
 
+# Find the services that also implement Commander. The others are registered
+# with RegisterWithoutCommands, so their command stays out of --help.
+COMMANDERS_JSON=$(LOG_LEVEL=error go tool gofindimpl \
+	-interface ${SERVICE_IF_FILE}:Commander \
+	-dir ${SERVICES_DIR})
+
 # Check if any services were found
 SERVICE_COUNT=$(echo "$SERVICES_JSON" | jq length)
 if [ "$SERVICE_COUNT" -eq 0 ]; then
@@ -49,9 +55,12 @@ EOF
 
 # Compute unique import aliases from path (handles duplicate package names)
 # e.g. services/http/api -> httpapi, services/hello-world -> helloworld
-SERVICES_JSON=$(echo "$SERVICES_JSON" | jq --arg sdir "${SERVICES_DIR}/" '
-    [.[] | . + {
-        alias: (.packagePath | split($sdir)[1] | gsub("[/-]"; ""))
+SERVICES_JSON=$(echo "$SERVICES_JSON" | jq --arg sdir "${SERVICES_DIR}/" \
+	--argjson commanders "$COMMANDERS_JSON" '
+    ([($commanders // [])[].packagePath]) as $cmdPaths
+    | [.[] | . + {
+        alias: (.packagePath | split($sdir)[1] | gsub("[/-]"; "")),
+        register: (if (.packagePath | IN($cmdPaths[])) then "Register" else "RegisterWithoutCommands" end)
     }]
 ')
 
@@ -65,7 +74,7 @@ SERVICES_JSON=$(echo "$SERVICES_JSON" | jq --arg sdir "${SERVICES_DIR}/" '
 	echo "func Init() {"
 	echo "	sm := servicemanager.GetInstance()"
 	echo ""
-	echo "$SERVICES_JSON" | jq -r '.[] | "\tsm.Register(" + .alias + ".ServiceName, func() (servicemanager.Service, error) {\n\t\treturn " + .alias + ".New()\n\t})\n"'
+	echo "$SERVICES_JSON" | jq -r '.[] | "\tsm." + .register + "(" + .alias + ".ServiceName, func() (servicemanager.Service, error) {\n\t\treturn " + .alias + ".New()\n\t})\n"'
 	echo "}"
 } >>"$REGISTRATION_FILE"
 

@@ -14,7 +14,14 @@ import (
 	"github.com/psyb0t/gonfiguration"
 )
 
-var ErrShutdownTimeout = errors.New("shutdown timeout")
+var (
+	ErrShutdownTimeout = errors.New("shutdown timeout")
+	// ErrInvalidShutdownTimeout is returned when RUNNER_SHUTDOWNTIMEOUT is
+	// not a positive duration.
+	ErrInvalidShutdownTimeout = errors.New(
+		"RUNNER_SHUTDOWNTIMEOUT must be a positive duration",
+	)
+)
 
 type Runnable interface {
 	Run(ctx context.Context) error
@@ -61,12 +68,32 @@ func getConfig() (*config, error) {
 		)
 	}
 
+	// A zero or negative timeout makes the shutdown context expired from the
+	// start, so every shutdown would end in ErrShutdownTimeout.
+	if cfg.ShutdownTimeout <= 0 {
+		return nil, ctxerrors.Wrapf(
+			ErrInvalidShutdownTimeout, "got %s", cfg.ShutdownTimeout,
+		)
+	}
+
 	return cfg, nil
 }
 
 func (r *appRunner) run(ctx context.Context) error {
 	sigCh := r.setupSignalHandling()
 	defer signal.Stop(sigCh)
+
+	return r.runWithSignals(ctx, sigCh)
+}
+
+// runWithSignals is run with the signal channel supplied, so a test can
+// deliver a signal without sending one to the test process.
+func (r *appRunner) runWithSignals(
+	ctx context.Context,
+	sigCh chan os.Signal,
+) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	errCh := make(chan error, 1)
 
@@ -78,8 +105,12 @@ func (r *appRunner) run(ctx context.Context) error {
 
 	shutdownErr := r.waitForShutdown(ctx, sigCh, errCh)
 
+	// Tell Run to return before the runner waits for it. Stop gets a copy of
+	// ctx without this cancellation.
+	cancel()
+
 	return r.gracefulShutdown(
-		ctx, &wg, shutdownErr,
+		ctx, &wg, errCh, shutdownErr,
 	)
 }
 
@@ -141,9 +172,14 @@ func (r *appRunner) waitForShutdown(
 	}
 }
 
+// gracefulShutdown stops the application and waits for both Stop and Run to
+// return. It reports every error that happened: the one that started the
+// shutdown, a Stop failure, and a Run failure that came after shutdown began.
+// A failure is never dropped because the other call finished first.
 func (r *appRunner) gracefulShutdown(
 	ctx context.Context,
 	wg *sync.WaitGroup,
+	errCh <-chan error,
 	shutdownErr error,
 ) error {
 	ctxscope.GetLogger(ctx).Info("initiating graceful shutdown")
@@ -153,12 +189,12 @@ func (r *appRunner) gracefulShutdown(
 	)
 	defer cancel()
 
+	// The send always happens, nil included, before the WaitGroup is
+	// released, so the result is there to read once doneCh closes.
 	stopErrCh := make(chan error, 1)
 
 	wg.Go(func() {
-		if err := r.runnable.Stop(shutdownCtx); err != nil {
-			stopErrCh <- err
-		}
+		stopErrCh <- r.runnable.Stop(shutdownCtx)
 	})
 
 	doneCh := make(chan struct{})
@@ -169,39 +205,53 @@ func (r *appRunner) gracefulShutdown(
 	}()
 
 	select {
-	case err := <-stopErrCh:
-		return ctxerrors.Wrap(errors.Join(shutdownErr, err), "stop application")
-	case <-shutdownCtx.Done():
-		return r.handleShutdownTimeout(
-			shutdownCtx, shutdownErr,
-		)
 	case <-doneCh:
 		ctxscope.GetLogger(ctx).Info("shutdown completed")
-	}
+	case <-shutdownCtx.Done():
+		// shutdownCtx is a timeout context and nothing else cancels it
+		// before this function returns, so Done means the deadline passed.
+		ctxscope.GetLogger(ctx).Error("shutdown timeout exceeded")
 
-	return shutdownErr
-}
-
-func (r *appRunner) handleShutdownTimeout(
-	shutdownCtx context.Context,
-	shutdownErr error,
-) error {
-	err := shutdownCtx.Err()
-	if err == nil {
-		return shutdownErr
-	}
-
-	if errors.Is(err, context.DeadlineExceeded) {
-		ctxscope.GetLogger(shutdownCtx).Error("shutdown timeout exceeded")
-
-		return ErrShutdownTimeout
-	}
-
-	if shutdownErr != nil {
-		return ctxerrors.Wrap(
-			shutdownErr, err.Error(),
+		return errors.Join(
+			shutdownErr,
+			ErrShutdownTimeout,
+			wrapStopError(readyError(stopErrCh)),
 		)
 	}
 
-	return ctxerrors.Wrap(err, "shutdown error")
+	// waitForShutdown already read Run's result when Run ended the app. When
+	// a signal or the context did, the result is still in errCh.
+	var runErr error
+	if shutdownErr == nil {
+		runErr = <-errCh
+	}
+
+	if runErr != nil {
+		ctxscope.GetLogger(ctx).Error("application error during shutdown",
+			"err", runErr,
+		)
+
+		runErr = ctxerrors.Wrap(runErr, "run application")
+	}
+
+	return errors.Join(shutdownErr, runErr, wrapStopError(<-stopErrCh))
+}
+
+// readyError returns the error already sent on ch, or nil when nothing has
+// been sent yet.
+func readyError(ch <-chan error) error {
+	select {
+	case err := <-ch:
+		return err
+	default:
+		return nil
+	}
+}
+
+func wrapStopError(err error) error {
+	if err == nil {
+		return nil
+	}
+
+	return ctxerrors.Wrap(err, "stop application")
 }

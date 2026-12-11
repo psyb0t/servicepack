@@ -18,19 +18,19 @@ import (
 func Init() {
 	sm := servicemanager.GetInstance()
 
-	sm.Register(exampleapi.ServiceName, func() (servicemanager.Service, error) {
+	sm.RegisterWithoutCommands(exampleapi.ServiceName, func() (servicemanager.Service, error) {
 		return exampleapi.New()
 	})
 
-	sm.Register(examplecrasher.ServiceName, func() (servicemanager.Service, error) {
+	sm.RegisterWithoutCommands(examplecrasher.ServiceName, func() (servicemanager.Service, error) {
 		return examplecrasher.New()
 	})
 
-	sm.Register(exampledatabase.ServiceName, func() (servicemanager.Service, error) {
+	sm.RegisterWithoutCommands(exampledatabase.ServiceName, func() (servicemanager.Service, error) {
 		return exampledatabase.New()
 	})
 
-	sm.Register(exampleflaky.ServiceName, func() (servicemanager.Service, error) {
+	sm.RegisterWithoutCommands(exampleflaky.ServiceName, func() (servicemanager.Service, error) {
 		return exampleflaky.New()
 	})
 
@@ -38,19 +38,19 @@ func Init() {
 		return examplemigrator.New()
 	})
 
-	sm.Register(examplenestedgrpc.ServiceName, func() (servicemanager.Service, error) {
+	sm.RegisterWithoutCommands(examplenestedgrpc.ServiceName, func() (servicemanager.Service, error) {
 		return examplenestedgrpc.New()
 	})
 
-	sm.Register(examplenestedhttp.ServiceName, func() (servicemanager.Service, error) {
+	sm.RegisterWithoutCommands(examplenestedhttp.ServiceName, func() (servicemanager.Service, error) {
 		return examplenestedhttp.New()
 	})
 
-	sm.Register(exampleoptional.ServiceName, func() (servicemanager.Service, error) {
+	sm.RegisterWithoutCommands(exampleoptional.ServiceName, func() (servicemanager.Service, error) {
 		return exampleoptional.New()
 	})
 
-	sm.Register(helloworld.ServiceName, func() (servicemanager.Service, error) {
+	sm.RegisterWithoutCommands(helloworld.ServiceName, func() (servicemanager.Service, error) {
 		return helloworld.New()
 	})
 
